@@ -111,11 +111,12 @@ pub fn run_resume(agent_cli: &str, cwd: &str, session_id: &str) -> JumpOutcome {
 // ---------------------------------------------------------------------------
 
 /// Parse `ps -o tty= -p <pid>` output into a `/dev/...` path.
-/// Returns `None` when the process has no controlling tty (`??` or empty).
-#[cfg(any(test, target_os = "macos"))]
+/// Returns `None` when the process has no controlling tty (`??` on macOS,
+/// `?` on Linux, or empty).
+#[cfg(any(test, unix))]
 fn parse_tty(raw: &str) -> Option<String> {
     let t = raw.trim();
-    if t.is_empty() || t == "??" {
+    if t.is_empty() || t == "??" || t == "?" {
         return None;
     }
     Some(format!("/dev/{t}"))
@@ -167,8 +168,9 @@ fn find_pane_target(list_output: &str, is_descendant: impl Fn(u32) -> bool) -> O
 // ---------------------------------------------------------------------------
 
 /// Controlling tty of a process as a `/dev/...` path, via `ps -o tty=`.
-#[cfg(target_os = "macos")]
-fn pid_tty(pid: u32) -> Option<String> {
+/// Also used by [`crate::stop`] to reset a killed agent's terminal.
+#[cfg(unix)]
+pub(crate) fn pid_tty(pid: u32) -> Option<String> {
     let out = Command::new("ps")
         .args(["-o", "tty=", "-p", &pid.to_string()])
         .output()
@@ -304,6 +306,7 @@ mod tests {
     fn parse_tty_no_controlling_tty_is_none() {
         assert_eq!(parse_tty("??"), None);
         assert_eq!(parse_tty("?? \n"), None);
+        assert_eq!(parse_tty("?\n"), None);
         assert_eq!(parse_tty(""), None);
         assert_eq!(parse_tty("   "), None);
     }

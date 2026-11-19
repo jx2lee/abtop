@@ -61,6 +61,7 @@ pub mod locale;
 pub mod model;
 pub mod setup;
 pub mod snapshot;
+mod stop;
 pub mod theme;
 pub mod ui;
 

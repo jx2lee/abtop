@@ -779,22 +779,11 @@ impl App {
             if sid == session.session_id && ts.elapsed().as_secs() < 2 {
                 // Confirmed — verify PID still runs a killable agent before killing
                 let pid = session.pid;
-                let verified = std::process::Command::new("ps")
-                    .args(["-p", &pid.to_string(), "-o", "command="])
-                    .output()
-                    .ok()
-                    .map(|output| {
-                        let cmd = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                        is_killable_agent_command(&cmd)
-                    })
-                    .unwrap_or(false);
-                if !verified {
+                if !pid_runs_killable_agent(pid) {
                     self.set_status(format!("PID {} is no longer a known agent process", pid));
                     return;
                 }
-                let _ = std::process::Command::new("kill")
-                    .args(["-9", &pid.to_string()])
-                    .output();
+                crate::stop::stop_agent(pid, pid_runs_killable_agent);
                 self.tick();
                 return;
             }
@@ -1141,6 +1130,14 @@ fn is_supported_agent_command(cmd: &str) -> bool {
         || crate::collector::process::cmd_has_binary(cmd, "codex")
         || crate::collector::process::cmd_has_binary(cmd, "opencode")
         || crate::collector::process::cmd_has_binary(cmd, "agy")
+}
+
+fn pid_runs_killable_agent(pid: u32) -> bool {
+    std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .output()
+        .map(|output| is_killable_agent_command(String::from_utf8_lossy(&output.stdout).trim()))
+        .unwrap_or(false)
 }
 
 fn is_killable_agent_command(cmd: &str) -> bool {

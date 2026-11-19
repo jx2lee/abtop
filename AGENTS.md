@@ -290,7 +290,7 @@ Tracks child processes that have open ports. When a parent session dies but the 
 |-----|--------|
 | `↑`/`↓` or `k`/`j` | Select session in list |
 | `Enter` | Jump to session terminal (cmux / tmux / iTerm2) |
-| `x` | Kill selected session (SIGKILL); on a Stop row, dismiss it |
+| `x` | Kill selected session (SIGTERM, SIGKILL after 5s, then reset its terminal's mouse/alt-screen/key modes; see `stop.rs`); on a Stop row, dismiss it |
 | `S` | Show/hide stopped Claude sessions (`Enter` twice on one resumes it in a new detached tmux session and switches to it once Claude starts, or shows the command outside tmux) |
 | `X` | Kill all orphan ports |
 | `q` | Quit |
