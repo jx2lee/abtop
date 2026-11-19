@@ -106,6 +106,8 @@ Session file format:
 - Files that carry `version` get the new `sessionId` written by `/clear`, before that sid has a transcript. Only files without `version` fall back to the newest transcript in the project dir.
 - Verify PID alive with shared `ps` data containing a `claude` binary.
 - Skip sessions whose PID descends from abtop's own `claude --print` summary children without hiding user-spawned non-interactive sessions.
+- Background jobs (`kind: "bg"`) carry `jobId` and `name`. A `name` other than the `jobId` is the user's name for the job and is shown as the session name; for interactive sessions `name` is an auto name (`t-55`) and is ignored. Files with `spare: true` are workers launched ahead of the next job and are not listed.
+- A fork (`--fork-session --resume <sid or transcript path>`, which is how background jobs start) has no transcript until its first prompt. Until then the source transcript is parsed under the fork's sid; only paths under the config root's `projects/` are read.
 
 ### 2. Claude Code transcript: `{config-root}/projects/{encoded-path}/{sessionId}.jsonl`
 Path encoding: `/Users/foo/bar` → `-Users-foo-bar`

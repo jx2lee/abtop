@@ -482,6 +482,10 @@ impl ClaudeCollector {
         let content = fs::read_to_string(path).ok()?;
         let mut sf: SessionFile = serde_json::from_str(&content).ok()?;
         sf.sanitize();
+        // A spare has nothing to show until a background job takes it.
+        if sf.spare {
+            return None;
+        }
 
         // Resolve the project dir that actually holds this session's
         // transcripts. For worktree sessions the on-disk dir does not match
@@ -555,7 +559,15 @@ impl ClaudeCollector {
             }
         });
 
-        if let Some(ref tp) = transcript_path {
+        // A fork writes its own transcript only after its first prompt. Until
+        // then read the source transcript, whose history the fork carries.
+        // When the own file appears, its new identity triggers a full reparse.
+        let parse_path = transcript_path.clone().or_else(|| {
+            let source = proc_cmd.and_then(fork_source_arg)?;
+            resolve_fork_source(source, project_dir.as_deref(), &config.projects_dir)
+        });
+
+        if let Some(ref tp) = parse_path {
             let cached = self.transcript_cache.remove(&sf.session_id);
             // Detect file replacement: if the file identity changed, reparse from scratch.
             let identity_changed = cached
@@ -716,7 +728,10 @@ impl ClaudeCollector {
         let context_history = cached.context_history.clone();
         let compaction_count = cached.compaction_count;
         let initial_prompt = cached.initial_prompt.clone();
-        let session_name = cached.session_name.clone();
+        let session_name = match sf.bg_job_name() {
+            Some(name) => name.to_string(),
+            None => cached.session_name.clone(),
+        };
         let first_assistant_text = cached.first_assistant_text.clone();
         let chat_messages = cached.chat_messages.clone();
         let tool_calls = cached.tool_calls.clone();
@@ -1467,6 +1482,43 @@ struct TranscriptResult {
     saw_turn: bool,
     /// File access audit log extracted from tool_use entries.
     file_accesses: Vec<FileAccess>,
+}
+
+/// The `--resume` value of a `--fork-session` launch (a session id or a
+/// transcript path). `None` for a plain resume, which keeps its session id.
+fn fork_source_arg(cmd: &str) -> Option<&str> {
+    let mut tokens = cmd.split_whitespace().peekable();
+    let (mut fork, mut source) = (false, None);
+    while let Some(tok) = tokens.next() {
+        match tok {
+            "--fork-session" => fork = true,
+            // A bare `--resume` opens the picker; the next token is a flag.
+            "--resume" | "-r" => source = tokens.next_if(|t| !t.starts_with('-')),
+            _ => {
+                if let Some(v) = tok.strip_prefix("--resume=") {
+                    source = Some(v);
+                }
+            }
+        }
+    }
+    source.filter(|_| fork)
+}
+
+/// Transcript a fork was made from: a path under `projects_dir`, or a session
+/// id looked up in the session's project dir.
+fn resolve_fork_source(
+    source: &str,
+    project_dir: Option<&Path>,
+    projects_dir: &Path,
+) -> Option<PathBuf> {
+    let path = if source.ends_with(".jsonl") {
+        PathBuf::from(source)
+    } else if source.contains(['/', '\\']) {
+        return None;
+    } else {
+        project_dir?.join(format!("{source}.jsonl"))
+    };
+    (path.starts_with(projects_dir) && path.is_file() && !is_symlink(&path)).then_some(path)
 }
 
 /// Check if a path is a symlink without following it.
@@ -3143,6 +3195,166 @@ n/Users/bob/.claude-alt/projects/-Users-bob-project/session.jsonl
         assert_eq!(session.session_id, session_id);
         assert_eq!(session.initial_prompt, "libproc prompt");
         assert_eq!(session.total_input_tokens, 12);
+    }
+
+    /// Session file of a background job as Claude Code 2.1.3xx writes it.
+    fn write_bg_session_file(
+        path: &Path,
+        pid: u32,
+        sid: &str,
+        cwd: &Path,
+        name: &str,
+        spare: bool,
+    ) {
+        std::fs::write(
+            path,
+            serde_json::json!({
+                "pid": pid,
+                "sessionId": sid,
+                "cwd": cwd.to_str().unwrap(),
+                "startedAt": 1774715116826u64,
+                "version": "2.1.328",
+                "kind": "bg",
+                "name": name,
+                "jobId": &sid[..8],
+                "spare": spare,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_bg_fork_before_first_prompt_reads_source_transcript_and_job_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join(".claude");
+        let (sessions, projects) = (profile.join("sessions"), profile.join("projects"));
+        let cwd = temp.path().join("repo");
+        for d in [&sessions, &projects, &cwd] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let source = write_transcript(&projects, &cwd, "f3a052a7-src", "parent prompt");
+
+        let (pid, sid) = (7101, "71b54d01-fork");
+        let session_path = sessions.join(format!("{pid}.json"));
+        write_bg_session_file(&session_path, pid, sid, &cwd, "PROJ-42: DR check", false);
+        let cmd = format!(
+            "claude --session-id {sid} --fork-session --resume {} --model claude-opus-5-5",
+            source.display()
+        );
+        let process_info = make_proc_info(pid, &cmd);
+        let config = ConfigDir::new(profile);
+        let ctx =
+            build_discovery_context(&[(session_path.clone(), config.clone())], &process_info, 0);
+        let mut collector = ClaudeCollector::new();
+        let load = |c: &mut ClaudeCollector| {
+            c.load_session(
+                &session_path,
+                &config,
+                &process_info,
+                &HashMap::new(),
+                &HashMap::new(),
+                &ctx,
+            )
+            .unwrap()
+        };
+
+        let session = load(&mut collector);
+        assert_eq!(session.session_id, sid);
+        assert_eq!(session.session_name, "PROJ-42: DR check");
+        assert_eq!(session.model, "claude-sonnet-4-6");
+        assert_eq!(session.total_input_tokens, 12);
+
+        // After the first prompt the fork's own transcript takes over.
+        write_transcript(&projects, &cwd, sid, "fork prompt");
+        let session = load(&mut collector);
+        assert_eq!(session.initial_prompt, "fork prompt");
+        assert_eq!(session.total_input_tokens, 12);
+    }
+
+    #[test]
+    fn test_spare_bg_worker_is_not_listed() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join(".claude");
+        let sessions = profile.join("sessions");
+        let cwd = temp.path().join("repo");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let (pid, sid) = (7102, "bfd51f29-spare");
+        let session_path = sessions.join(format!("{pid}.json"));
+        write_bg_session_file(&session_path, pid, sid, &cwd, "bfd51f29", true);
+        let process_info = make_proc_info(pid, "claude --session-id bfd51f29-spare --agent claude");
+        let config = ConfigDir::new(profile);
+        let ctx =
+            build_discovery_context(&[(session_path.clone(), config.clone())], &process_info, 0);
+
+        assert!(ClaudeCollector::new()
+            .load_session(
+                &session_path,
+                &config,
+                &process_info,
+                &HashMap::new(),
+                &HashMap::new(),
+                &ctx
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn test_fork_source_arg() {
+        assert_eq!(
+            fork_source_arg("claude --session-id x --fork-session --resume /p/a.jsonl --model m"),
+            Some("/p/a.jsonl")
+        );
+        assert_eq!(
+            fork_source_arg("claude --resume=abc --fork-session"),
+            Some("abc")
+        );
+        assert_eq!(fork_source_arg("claude -r abc --fork-session"), Some("abc"));
+        // A plain resume keeps the source's session id, so no fallback.
+        assert_eq!(fork_source_arg("claude --resume abc"), None);
+        // A bare `--resume` opens the picker.
+        assert_eq!(fork_source_arg("claude --resume --fork-session"), None);
+    }
+
+    #[test]
+    fn test_resolve_fork_source_stays_under_projects_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let projects = temp.path().join("projects");
+        let project_dir = projects.join("-repo");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(project_dir.join("abc.jsonl"), "").unwrap();
+        let outside = temp.path().join("outside.jsonl");
+        std::fs::write(&outside, "").unwrap();
+
+        assert_eq!(
+            resolve_fork_source("abc", Some(&project_dir), &projects),
+            Some(project_dir.join("abc.jsonl"))
+        );
+        let by_path = project_dir.join("abc.jsonl");
+        assert!(resolve_fork_source(by_path.to_str().unwrap(), None, &projects).is_some());
+        assert!(resolve_fork_source(outside.to_str().unwrap(), None, &projects).is_none());
+        assert!(resolve_fork_source("../abc", Some(&project_dir), &projects).is_none());
+        assert!(resolve_fork_source("missing", Some(&project_dir), &projects).is_none());
+    }
+
+    #[test]
+    fn test_bg_job_name_skips_auto_names() {
+        let sf = |kind: &str, name: &str| SessionFile {
+            pid: 1,
+            session_id: "71b54d01-x".into(),
+            cwd: "/r".into(),
+            started_at: 0,
+            kind: kind.into(),
+            version: String::new(),
+            name: name.into(),
+            job_id: "71b54d01".into(),
+            spare: false,
+        };
+        assert_eq!(sf("bg", "DR check").bg_job_name(), Some("DR check"));
+        assert_eq!(sf("bg", "71b54d01").bg_job_name(), None);
+        assert_eq!(sf("bg", "").bg_job_name(), None);
+        assert_eq!(sf("interactive", "t-55").bg_job_name(), None);
     }
 
     #[test]

@@ -280,6 +280,16 @@ pub struct SessionFile {
     /// Claude Code version; empty on files too old to record it.
     #[serde(default)]
     pub version: String,
+    /// For a background job (`kind: "bg"`), the name the user gave it, or
+    /// its job id when unnamed. Interactive sessions get an auto name here
+    /// (`t-55`), so it is not shown for them.
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "jobId")]
+    pub job_id: String,
+    /// A background worker launched ahead of the next job; no conversation yet.
+    #[serde(default)]
+    pub spare: bool,
 }
 
 impl SessionFile {
@@ -287,6 +297,14 @@ impl SessionFile {
     pub fn sanitize(&mut self) {
         truncate_string(&mut self.session_id, 256);
         truncate_string(&mut self.cwd, 4096);
+        truncate_string(&mut self.name, 1024);
+        truncate_string(&mut self.job_id, 256);
+    }
+
+    /// Name the user gave a background job; `None` when it is just the job id.
+    pub fn bg_job_name(&self) -> Option<&str> {
+        (self.kind == "bg" && !self.name.is_empty() && self.name != self.job_id)
+            .then_some(self.name.as_str())
     }
 }
 
