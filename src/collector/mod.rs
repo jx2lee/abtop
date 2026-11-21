@@ -159,10 +159,29 @@ pub(crate) fn context_window_for_model(
     if transcript_model.contains("[1m]")
         || configured_model.contains("[1m]")
         || max_context_tokens > 200_000
+        || has_native_1m_context(transcript_model)
     {
         1_000_000
     } else {
         200_000
+    }
+}
+
+/// Claude 5 models (Opus, Sonnet, Haiku 5.x) and Fable / Mythos have a 1M
+/// window by default: Claude Code shows a `claude-opus-5-5` session against
+/// 1M with no `[1m]` in the model name. Older models default to 200K.
+fn has_native_1m_context(model: &str) -> bool {
+    let Some(i) = model.find("claude-") else {
+        return false;
+    };
+    let mut parts = model[i + "claude-".len()..].split('-');
+    match parts.next() {
+        Some("fable" | "mythos") => true,
+        Some("opus" | "sonnet" | "haiku") => parts
+            .next()
+            .and_then(|major| major.parse::<u32>().ok())
+            .is_some_and(|major| major >= 5),
+        _ => false,
     }
 }
 

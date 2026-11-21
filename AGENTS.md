@@ -110,7 +110,8 @@ Session file format:
 - A fork (`--fork-session --resume <sid or transcript path>`, which is how background jobs start) has no transcript until its first prompt. Until then the source transcript is parsed under the fork's sid; only paths under the config root's `projects/` are read.
 
 ### 2. Claude Code transcript: `{config-root}/projects/{encoded-path}/{sessionId}.jsonl`
-Path encoding: `/Users/foo/bar` → `-Users-foo-bar`
+Path encoding: every character other than an ASCII letter or digit becomes `-` (one per UTF-16 unit): `/Users/jane.doe@corp.com/my_repo` → `-Users-jane-doe-corp-com-my-repo`. A wrong encoding is silent: the lookup falls back to scanning every project dir for the sid.
+- Two processes can share a sid: `claude --resume <sid>` from another cwd while the session still runs. Each writes its own `{sid}.jsonl` in its own cwd's project dir, so sessions are keyed (and deduplicated, and cached) by sid and PID, not sid alone.
 
 Key line types:
 
@@ -270,9 +271,10 @@ Each session gets a one-line summary title generated via `claude --print`:
 ## Context Window Calculation
 
 Not provided in data files. Derive:
-- **Window size**: hardcode by model name
+- **Window size**: hardcode by model name (`context_window_for_model`)
+  - Claude 5 (`claude-opus-5-5`, `claude-sonnet-5`, `claude-haiku-5-5`, …) and Fable / Mythos → 1,000,000 (default; Claude Code shows them against 1M with no `[1m]`)
   - `claude-opus-4-6` → 200,000 (default)
-  - `claude-opus-4-6[1m]` → 1,000,000
+  - `claude-opus-4-6[1m]`, or `[1m]` in the settings `model`, or any turn above 200K → 1,000,000
   - `claude-sonnet-4-6` → 200,000
   - `claude-haiku-4-5` → 200,000
 - **Current usage**: last `assistant` line's `input_tokens + cache_read_input_tokens`. `cache_creation_input_tokens` is intentionally excluded — on compaction turns the same tokens can be reported as both `cache_creation` *and* `cache_read`, and summing all three double-counts (#54). Matches Claude Code's own statusline and the Codex collector.
@@ -414,7 +416,7 @@ abtop reads transcripts, prompts, tool inputs, and memory files. These may conta
 - **stats-cache.json is stale**: only updated on `/stats` command. Don't use for live data.
 - **Context window not in data**: must hardcode per model. Will break if Anthropic/OpenAI add new models.
 - **Rate limit is account-level**: shared across all sessions. Don't show per-session.
-- **Path encoding**: `/Users/foo/bar` → `-Users-foo-bar`. Used for transcript directory names.
+- **Path encoding**: non-alphanumerics → `-` (`/Users/a@b.com/x` → `-Users-a-b-com-x`). Used for transcript directory names.
 - **Path encoding collision**: `-Users-foo-bar-baz` could be `/Users/foo/bar-baz` or `/Users/foo-bar/baz`. Use session JSON's `cwd` as source of truth.
 - **lsof can be slow**: on macOS with many open files. Cache results, poll every 10s.
 - **Child process tree**: `pgrep -P` only gets direct children. Build full tree from `ps -eo ppid`.

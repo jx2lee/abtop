@@ -112,7 +112,9 @@ pub struct App {
     /// Transient status message shown in the footer (auto-clears after 3s).
     pub status_msg: Option<(String, Instant)>,
     /// Kill confirmation: (session id, timestamp). Expires after 2s.
-    kill_confirm: Option<(String, Instant)>,
+    /// Session id and PID awaiting a second `x`; the PID tells apart two
+    /// processes sharing an id.
+    kill_confirm: Option<(String, u32, Instant)>,
     /// Pending Enter-to-resume confirmation for a Killed row: (session id, timestamp)
     resume_confirm: Option<(String, Instant)>,
     pub theme: Theme,
@@ -775,8 +777,8 @@ impl App {
         }
 
         // Check if we have a pending confirmation for this exact session
-        if let Some((sid, ts)) = self.kill_confirm.take() {
-            if sid == session.session_id && ts.elapsed().as_secs() < 2 {
+        if let Some((sid, pid, ts)) = self.kill_confirm.take() {
+            if sid == session.session_id && pid == session.pid && ts.elapsed().as_secs() < 2 {
                 // Confirmed — verify PID still runs a killable agent before killing
                 let pid = session.pid;
                 if !pid_runs_killable_agent(pid) {
@@ -795,7 +797,7 @@ impl App {
             .get(&session.session_id)
             .cloned()
             .unwrap_or_else(|| format!("PID {}", session.pid));
-        self.kill_confirm = Some((session.session_id.clone(), Instant::now()));
+        self.kill_confirm = Some((session.session_id.clone(), session.pid, Instant::now()));
         self.set_status(format!("Press x again to kill: {}", name));
     }
 
@@ -803,8 +805,8 @@ impl App {
     /// Only abtop's record is dropped; the transcript stays on disk.
     fn dismiss_selected_killed(&mut self) {
         let selected_sid = self.sessions[self.selected].session_id.clone();
-        if let Some((sid, ts)) = self.kill_confirm.take() {
-            if sid == selected_sid && ts.elapsed().as_secs() < 2 {
+        if let Some((sid, pid, ts)) = self.kill_confirm.take() {
+            if sid == selected_sid && pid == 0 && ts.elapsed().as_secs() < 2 {
                 if self.collector.forget_killed(&sid) {
                     self.set_status(format!("dismissed stopped session {}", sid));
                 }
@@ -817,7 +819,7 @@ impl App {
             .get(&selected_sid)
             .cloned()
             .unwrap_or_else(|| selected_sid.clone());
-        self.kill_confirm = Some((selected_sid, Instant::now()));
+        self.kill_confirm = Some((selected_sid, 0, Instant::now()));
         self.set_status(format!("Press x again to dismiss: {}", name));
     }
 
@@ -1146,13 +1148,20 @@ fn is_killable_agent_command(cmd: &str) -> bool {
 }
 
 /// Where a session sits in a freshly collected list, so the cursor stays on it
-/// when the order changes. Falls back to the PID because `/clear` changes a live
-/// session's id; Killed rows have PID 0 and match by id only.
+/// when the order changes. Id and PID first, since two processes can share an
+/// id (`claude --resume` of a session still running elsewhere). Falls back to
+/// the id, then the PID because `/clear` changes a live session's id; Killed
+/// rows have PID 0 and match by id only.
 fn find_same_session(sessions: &[AgentSession], cli: &str, sid: &str, pid: u32) -> Option<usize> {
     let same_cli = |s: &AgentSession| s.agent_cli == cli;
     sessions
         .iter()
-        .position(|s| same_cli(s) && s.session_id == sid)
+        .position(|s| same_cli(s) && s.session_id == sid && s.pid == pid)
+        .or_else(|| {
+            sessions
+                .iter()
+                .position(|s| same_cli(s) && s.session_id == sid)
+        })
         .or_else(|| {
             if pid == 0 {
                 return None;
@@ -1243,6 +1252,9 @@ mod tests {
         assert_eq!(find_same_session(&sessions, "codex", "a", 1), None);
         // PID 0 must not match another Killed row.
         assert_eq!(find_same_session(&sessions, "claude", "gone", 0), None);
+        // Two processes resumed the same id: stay on the selected one.
+        let shared = vec![session("same", 7), session("same", 8)];
+        assert_eq!(find_same_session(&shared, "claude", "same", 8), Some(1));
     }
 
     #[test]
@@ -1257,7 +1269,7 @@ mod tests {
         app.kill_selected();
         app.sessions.swap(0, 1);
         app.kill_selected();
-        let (sid, _) = app.kill_confirm.as_ref().expect("asks again");
+        let (sid, _, _) = app.kill_confirm.as_ref().expect("asks again");
         assert_eq!(sid, "second");
     }
 

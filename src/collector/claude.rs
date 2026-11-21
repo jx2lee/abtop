@@ -54,7 +54,10 @@ pub struct ClaudeCollector {
     configured_config_dirs: Vec<PathBuf>,
     /// Cached transcript parse results keyed by session_id.
     /// On each tick, only new bytes since `new_offset` are parsed.
-    transcript_cache: HashMap<String, TranscriptResult>,
+    /// Parsed transcripts by (session id, PID). Two processes can share a
+    /// sid (`claude --resume <sid>` while the session still runs elsewhere),
+    /// each writing its own transcript in its own cwd's project dir.
+    transcript_cache: HashMap<(String, u32), TranscriptResult>,
     /// Remembers live sessions across runs to surface killed ones.
     killed_tracker: KilledTracker,
     /// Transcript path of each interactive session seen alive this tick.
@@ -319,10 +322,12 @@ impl ClaudeCollector {
     /// set and its cache entry (with stale token counters) is removed on
     /// the very next tick — without this, counters would persist forever.
     fn evict_stale_cache(&mut self, sessions: &[AgentSession]) {
-        let active_ids: std::collections::HashSet<&str> =
-            sessions.iter().map(|s| s.session_id.as_str()).collect();
+        let active: std::collections::HashSet<(&str, u32)> = sessions
+            .iter()
+            .map(|s| (s.session_id.as_str(), s.pid))
+            .collect();
         self.transcript_cache
-            .retain(|sid, _| active_ids.contains(sid.as_str()));
+            .retain(|(sid, pid), _| active.contains(&(sid.as_str(), *pid)));
     }
 
     fn load_session_paths(
@@ -339,7 +344,7 @@ impl ClaudeCollector {
             if let Some(session) =
                 self.load_session(path, config, process_info, children_map, ports, ctx)
             {
-                if seen_ids.insert(session.session_id.clone()) {
+                if seen_ids.insert((session.session_id.clone(), session.pid)) {
                     sessions.push(session);
                 }
             }
@@ -567,8 +572,9 @@ impl ClaudeCollector {
             resolve_fork_source(source, project_dir.as_deref(), &config.projects_dir)
         });
 
+        let cache_key = (sf.session_id.clone(), sf.pid);
         if let Some(ref tp) = parse_path {
-            let cached = self.transcript_cache.remove(&sf.session_id);
+            let cached = self.transcript_cache.remove(&cache_key);
             // Detect file replacement: if the file identity changed, reparse from scratch.
             let identity_changed = cached
                 .as_ref()
@@ -598,7 +604,7 @@ impl ClaudeCollector {
             if let Some(mut prev) = cached {
                 // File replaced, shrank, or first parse — replace entirely
                 if identity_changed || from_offset == 0 || delta.new_offset < from_offset {
-                    self.transcript_cache.insert(sf.session_id.clone(), delta);
+                    self.transcript_cache.insert(cache_key.clone(), delta);
                 } else {
                     // Merge delta into cached result
                     if delta.model != "-" {
@@ -670,11 +676,11 @@ impl ClaudeCollector {
                         prev.file_accesses.drain(..len - MAX_FILE_ACCESSES);
                     }
                     prev.new_offset = delta.new_offset;
-                    self.transcript_cache.insert(sf.session_id.clone(), prev);
+                    self.transcript_cache.insert(cache_key.clone(), prev);
                 }
             } else {
                 // First parse — store full result
-                self.transcript_cache.insert(sf.session_id.clone(), delta);
+                self.transcript_cache.insert(cache_key.clone(), delta);
             }
         }
 
@@ -710,7 +716,7 @@ impl ClaudeCollector {
         };
         let cached = self
             .transcript_cache
-            .get(&sf.session_id)
+            .get(&cache_key)
             .unwrap_or(&empty_result);
 
         let model = cached.model.clone();
@@ -2080,13 +2086,21 @@ fn clean_chat_text(raw: &str, max: usize) -> String {
     truncate(&redacted, max)
 }
 
+/// Claude Code's project dir name for a cwd: every character other than an
+/// ASCII letter or digit becomes `-`, one per UTF-16 unit, like its
+/// `replace(/[^a-zA-Z0-9]/g, "-")`. A miss (`@` in `user@host` home dirs)
+/// sends every lookup to the scan in [`resolve_project_dir`], which picks
+/// whichever dir holds the sid first.
 fn encode_cwd_path(cwd: &str) -> String {
-    cwd.chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' | '_' | '.' => '-',
-            _ => c,
-        })
-        .collect()
+    let mut encoded = String::with_capacity(cwd.len());
+    for c in cwd.chars() {
+        if c.is_ascii_alphanumeric() {
+            encoded.push(c);
+        } else {
+            encoded.extend(std::iter::repeat_n('-', c.len_utf16()));
+        }
+    }
+    encoded
 }
 
 fn extract_prompt_text(message: &Value) -> String {
@@ -3273,6 +3287,59 @@ n/Users/bob/.claude-alt/projects/-Users-bob-project/session.jsonl
     }
 
     #[test]
+    fn test_two_processes_sharing_a_sid_each_read_their_own_transcript() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join(".claude");
+        let (sessions, projects) = (profile.join("sessions"), profile.join("projects"));
+        // `@` in the path, as in `user@corp.com` home dirs.
+        let (repo, worktree) = (temp.path().join("a@b/repo"), temp.path().join("a@b/wt"));
+        for d in [&sessions, &projects, &repo, &worktree] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let sid = "2f8d0b37-shared";
+        write_transcript(&projects, &repo, sid, "original prompt");
+        write_transcript(&projects, &worktree, sid, "resumed prompt");
+
+        let mut paths = Vec::new();
+        let mut process_info = HashMap::new();
+        for (pid, cwd) in [(6601, &repo), (6602, &worktree)] {
+            let path = sessions.join(format!("{pid}.json"));
+            std::fs::write(
+                &path,
+                serde_json::json!({
+                    "pid": pid, "sessionId": sid, "cwd": cwd.to_str().unwrap(),
+                    "startedAt": 1774715116826u64, "kind": "interactive", "version": "2.1.330",
+                })
+                .to_string(),
+            )
+            .unwrap();
+            process_info.extend(make_proc_info(pid, "claude"));
+            paths.push((path, ConfigDir::new(profile.clone())));
+        }
+        let ctx = build_discovery_context(&paths, &process_info, 0);
+        let mut collector = ClaudeCollector::new();
+
+        for _ in 0..2 {
+            let mut rows = collector.load_session_paths(
+                &paths,
+                &process_info,
+                &HashMap::new(),
+                &HashMap::new(),
+                &ctx,
+            );
+            rows.sort_by_key(|s| s.pid);
+            let prompts: Vec<_> = rows
+                .iter()
+                .map(|s| (s.pid, s.initial_prompt.as_str()))
+                .collect();
+            assert_eq!(
+                prompts,
+                [(6601, "original prompt"), (6602, "resumed prompt")]
+            );
+        }
+    }
+
+    #[test]
     fn test_spare_bg_worker_is_not_listed() {
         let temp = tempfile::tempdir().unwrap();
         let profile = temp.path().join(".claude");
@@ -3655,6 +3722,11 @@ n/Users/bob/.claude-alt/projects/-Users-bob-project/session.jsonl
             encode_cwd_path("/home/user/my_project.v2"),
             "-home-user-my-project-v2"
         );
+        assert_eq!(
+            encode_cwd_path("/Users/jane.doe@corp.com/my repo"),
+            "-Users-jane-doe-corp-com-my-repo"
+        );
+        assert_eq!(encode_cwd_path("/src/한글"), "-src---");
     }
 
     #[test]
@@ -3680,6 +3752,28 @@ n/Users/bob/.claude-alt/projects/-Users-bob-project/session.jsonl
         assert_eq!(
             crate::collector::context_window_for_model("claude-opus-4-6", "", 250_000),
             1_000_000
+        );
+        // Claude 5 and Fable / Mythos default to 1M without `[1m]`.
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "us.anthropic.claude-opus-5-5-v1:0",
+        ] {
+            assert_eq!(
+                crate::collector::context_window_for_model(model, "", 70_000),
+                1_000_000,
+                "{model}"
+            );
+        }
+        assert_eq!(
+            crate::collector::context_window_for_model("claude-haiku-4-5-20251001", "", 0),
+            200_000
+        );
+        assert_eq!(
+            crate::collector::context_window_for_model("claude-3-5-sonnet-20241022", "", 0),
+            200_000
         );
     }
 
@@ -4693,7 +4787,7 @@ n/Users/bob/.claude-alt/projects/-Users-bob-project/session.jsonl
         assert_eq!(first[0].session_id, old_sid);
         assert_eq!(first[0].total_input_tokens, 12);
         assert!(
-            collector.transcript_cache.contains_key(old_sid),
+            collector.transcript_cache.keys().any(|(s, _)| s == old_sid),
             "poll 1 should have cached the old sid",
         );
 
@@ -4732,11 +4826,11 @@ n/Users/bob/.claude-alt/projects/-Users-bob-project/session.jsonl
             "counters must reflect only the new transcript, not old+new",
         );
         assert!(
-            !collector.transcript_cache.contains_key(old_sid),
+            !collector.transcript_cache.keys().any(|(s, _)| s == old_sid),
             "stale old sid must be evicted after /clear",
         );
         assert!(
-            collector.transcript_cache.contains_key(new_sid),
+            collector.transcript_cache.keys().any(|(s, _)| s == new_sid),
             "new sid must be present in the cache after poll 2",
         );
     }
