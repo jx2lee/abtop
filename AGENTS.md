@@ -157,6 +157,8 @@ Key line types:
 Discovery strategy:
 1. Find running `codex` processes via `ps`
 2. Map PID → open `rollout-*.jsonl` file via `lsof`
+   - Newer CLIs keep that fd in a managed `app-server`, not the TUI. Up to ~0.16x it is the TUI's child. From 0.172 one shared daemon, reparented to init, serves every TUI, so each of its rollouts goes to the TUI whose cwd matches the rollout's `session_meta` cwd.
+   - TUIs sharing a cwd are paired newest PID to newest rollout. Codex records no TUI ↔ thread link, so two such rows can show each other's thread.
 3. Parse JSONL for `session_meta`, `token_count` (includes rate_limits), `agent_message` events
 4. Detect finished sessions: scan today's directory for JSONL < 5 min old not owned by running process
 

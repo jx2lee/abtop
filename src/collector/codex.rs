@@ -4,7 +4,7 @@ use crate::model::{
     RateLimitInfo, SessionStatus, ToolCall, MAX_CHAT_MESSAGES, MAX_FILE_ACCESSES,
 };
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -31,6 +31,9 @@ pub struct CodexCollector {
     pub last_rate_limit: Option<RateLimitInfo>,
     desktop_recent_scanner: DesktopRecentRolloutScanner,
     session_names: SessionNameIndex,
+    /// Working directory per TUI PID that holds no rollout itself. A TUI
+    /// never changes its cwd, so it is read once per PID.
+    tui_cwds: HashMap<u32, String>,
 }
 
 /// Thread names set via Codex's `/rename`, read from
@@ -160,6 +163,7 @@ impl CodexCollector {
             last_rate_limit: None,
             desktop_recent_scanner: DesktopRecentRolloutScanner::new(),
             session_names: SessionNameIndex::new(codex_dir.join("session_index.jsonl")),
+            tui_cwds: HashMap::new(),
         }
     }
 
@@ -184,6 +188,8 @@ impl CodexCollector {
             .copied()
             .filter(|pid| !pid_to_jsonl.contains_key(pid))
             .collect();
+        self.tui_cwds
+            .retain(|pid, _| shared.process_info.contains_key(pid));
         if !unmapped.is_empty() {
             let daemon_pids: Vec<u32> = Self::find_codex_desktop_pids_from_shared(
                 &shared.process_info,
@@ -191,17 +197,38 @@ impl CodexCollector {
             )
             .into_iter()
             .filter(|d| {
-                unmapped
-                    .iter()
-                    .any(|cli| process::is_descendant_of(*d, *cli, &shared.process_info))
+                Self::is_shared_daemon(*d, &unmapped, &shared.process_info)
+                    || unmapped
+                        .iter()
+                        .any(|cli| process::is_descendant_of(*d, *cli, &shared.process_info))
             })
             .collect();
             let daemon_rollouts = super::mcp::map_pid_to_rollouts(&daemon_pids);
+            let mut rollout_cwds: HashMap<PathBuf, String> = HashMap::new();
+            if daemon_pids
+                .iter()
+                .any(|d| Self::is_shared_daemon(*d, &unmapped, &shared.process_info))
+            {
+                for &pid in &unmapped {
+                    if let Entry::Vacant(slot) = self.tui_cwds.entry(pid) {
+                        if let Some(cwd) = process::get_process_cwd(pid) {
+                            slot.insert(cwd);
+                        }
+                    }
+                }
+                rollout_cwds = daemon_rollouts
+                    .values()
+                    .flatten()
+                    .filter_map(|path| tui_rollout_cwd(path).map(|cwd| (path.clone(), cwd)))
+                    .collect();
+            }
             pid_to_jsonl.extend(Self::attribute_daemon_rollouts(
                 &unmapped,
                 &pid_to_jsonl,
                 &daemon_rollouts,
                 &shared.process_info,
+                &self.tui_cwds,
+                &rollout_cwds,
             ));
         }
         let pid_is_exec: HashMap<u32, bool> = codex_pids.into_iter().collect();
@@ -802,38 +829,79 @@ impl CodexCollector {
         pids
     }
 
-    /// Newer Codex CLIs (~0.16x) spawn a managed `app-server` child that holds
-    /// the rollout fd, so the TUI PID itself has none open. Give each such TUI
-    /// the newest rollout held by an app-server descending from it, never
-    /// reusing a rollout another PID already owns.
+    /// A managed app-server that no TUI started: from Codex 0.172 the daemon
+    /// is reparented to init and serves every TUI of the user.
+    fn is_shared_daemon(
+        daemon: u32,
+        unmapped_cli_pids: &[u32],
+        process_info: &HashMap<u32, ProcInfo>,
+    ) -> bool {
+        process_info
+            .get(&daemon)
+            .is_some_and(|info| info.command.contains("--managed-daemon"))
+            && !unmapped_cli_pids
+                .iter()
+                .any(|cli| process::is_descendant_of(daemon, *cli, process_info))
+    }
+
+    /// Newer Codex CLIs keep the rollout fd in a managed `app-server`, so the
+    /// TUI PID itself has none open. Give each such TUI the newest rollout
+    /// held by its own app-server child (~0.16x); failing that, the newest one
+    /// a shared daemon (0.172+) holds for the TUI's cwd. A rollout another PID
+    /// already owns is never reused.
     fn attribute_daemon_rollouts(
         unmapped_cli_pids: &[u32],
         mapped: &HashMap<u32, PathBuf>,
         daemon_rollouts: &HashMap<u32, Vec<PathBuf>>,
         process_info: &HashMap<u32, ProcInfo>,
+        tui_cwds: &HashMap<u32, String>,
+        rollout_cwds: &HashMap<PathBuf, String>,
     ) -> Vec<(u32, PathBuf)> {
+        let matches = |shared_pass: bool, cli: u32, daemon: u32, path: &PathBuf| {
+            if shared_pass {
+                Self::is_shared_daemon(daemon, unmapped_cli_pids, process_info)
+                    && tui_cwds
+                        .get(&cli)
+                        .is_some_and(|cwd| rollout_cwds.get(path) == Some(cwd))
+            } else {
+                process::is_descendant_of(daemon, cli, process_info)
+            }
+        };
+        // Newest TUI first, so TUIs sharing a cwd pair with rollouts in the
+        // same order on every tick instead of swapping rows.
+        let mut clis = unmapped_cli_pids.to_vec();
+        clis.sort_unstable_by(|a, b| b.cmp(a));
+
         let mut taken: HashSet<PathBuf> = mapped.values().cloned().collect();
-        let mut out = Vec::new();
-        for &cli in unmapped_cli_pids {
-            let mut candidates: Vec<&PathBuf> = daemon_rollouts
-                .iter()
-                .filter(|(daemon, _)| process::is_descendant_of(**daemon, cli, process_info))
-                .flat_map(|(_, paths)| paths)
-                .filter(|path| !taken.contains(*path))
-                .collect();
-            candidates.sort_by_key(|path| {
-                (
-                    std::cmp::Reverse(
-                        fs::metadata(path)
-                            .and_then(|meta| meta.modified())
-                            .unwrap_or(std::time::UNIX_EPOCH),
-                    ),
-                    (*path).clone(),
-                )
-            });
-            if let Some(path) = candidates.first() {
-                taken.insert((*path).clone());
-                out.push((cli, (*path).clone()));
+        let mut out: Vec<(u32, PathBuf)> = Vec::new();
+        for shared_pass in [false, true] {
+            for &cli in &clis {
+                if out.iter().any(|(pid, _)| *pid == cli) {
+                    continue;
+                }
+                let mut candidates: Vec<&PathBuf> = daemon_rollouts
+                    .iter()
+                    .flat_map(|(daemon, paths)| {
+                        paths
+                            .iter()
+                            .filter(move |path| matches(shared_pass, cli, *daemon, path))
+                    })
+                    .filter(|path| !taken.contains(*path))
+                    .collect();
+                candidates.sort_by_key(|path| {
+                    (
+                        std::cmp::Reverse(
+                            fs::metadata(path)
+                                .and_then(|meta| meta.modified())
+                                .unwrap_or(std::time::UNIX_EPOCH),
+                        ),
+                        (*path).clone(),
+                    )
+                });
+                if let Some(path) = candidates.first() {
+                    taken.insert((*path).clone());
+                    out.push((cli, (*path).clone()));
+                }
             }
         }
         out
@@ -1034,6 +1102,24 @@ impl CodexJSONLResult {
     fn is_codex_desktop(&self) -> bool {
         self.originator == "Codex Desktop"
     }
+}
+
+/// The cwd recorded in a rollout's first line (`session_meta`), unless the
+/// rollout belongs to Codex Desktop, whose threads are listed separately.
+fn tui_rollout_cwd(path: &Path) -> Option<String> {
+    let mut first = String::new();
+    BufReader::new(fs::File::open(path).ok()?)
+        .read_line(&mut first)
+        .ok()?;
+    let meta: Value = serde_json::from_str(&first).ok()?;
+    let payload = &meta["payload"];
+    if meta["type"] != "session_meta" || payload["originator"] == "Codex Desktop" {
+        return None;
+    }
+    payload["cwd"]
+        .as_str()
+        .filter(|cwd| !cwd.is_empty())
+        .map(str::to_string)
 }
 
 fn event_timestamp_ms(val: &Value) -> Option<u64> {
@@ -1820,6 +1906,8 @@ mod tests {
             &HashMap::new(),
             &daemon_rollouts,
             &procs,
+            &HashMap::new(),
+            &HashMap::new(),
         );
 
         // Only the TUI's own child counts; the unrelated Desktop app-server
@@ -1845,9 +1933,162 @@ mod tests {
             &[100],
             &mapped,
             &daemon_rollouts,
-            &procs
+            &procs,
+            &HashMap::new(),
+            &HashMap::new(),
         )
         .is_empty());
+    }
+
+    /// Codex 0.172: one daemon, reparented to init, holds the rollouts of
+    /// every TUI, so each TUI gets the rollout recorded for its cwd.
+    #[test]
+    fn shared_daemon_rollout_goes_to_the_tui_in_its_cwd() {
+        let procs: HashMap<u32, ProcInfo> = [
+            proc_info(100, 50, "codex --dangerously-bypass-approvals-and-sandbox"),
+            proc_info(200, 60, "codex"),
+            proc_info(
+                300,
+                1,
+                "/u/.codex/bin/codex app-server daemon pid-update-loop",
+            ),
+            proc_info(
+                301,
+                300,
+                "/u/.codex/bin/codex app-server --listen unix:// --managed-daemon",
+            ),
+            proc_info(400, 1, "/Applications/Codex.app/codex app-server"),
+        ]
+        .into_iter()
+        .map(|p| (p.pid, p))
+        .collect();
+        let (a, b, desktop) = (
+            PathBuf::from("/s/rollout-a.jsonl"),
+            PathBuf::from("/s/rollout-b.jsonl"),
+            PathBuf::from("/s/rollout-desktop.jsonl"),
+        );
+        let daemon_rollouts: HashMap<u32, Vec<PathBuf>> = [
+            (301, vec![a.clone(), b.clone()]),
+            (400, vec![desktop.clone()]),
+        ]
+        .into_iter()
+        .collect();
+        let tui_cwds: HashMap<u32, String> = [(100, "/w/b".into()), (200, "/w/a".into())]
+            .into_iter()
+            .collect();
+        let rollout_cwds: HashMap<PathBuf, String> = [
+            (a.clone(), "/w/a".into()),
+            (b.clone(), "/w/b".into()),
+            (desktop, "/w/a".into()),
+        ]
+        .into_iter()
+        .collect();
+
+        let mut got = CodexCollector::attribute_daemon_rollouts(
+            &[100, 200],
+            &HashMap::new(),
+            &daemon_rollouts,
+            &procs,
+            &tui_cwds,
+            &rollout_cwds,
+        );
+        got.sort();
+
+        assert_eq!(got, vec![(100, b), (200, a)]);
+    }
+
+    #[test]
+    fn shared_daemon_never_lends_a_rollout_from_another_cwd() {
+        let procs: HashMap<u32, ProcInfo> = [
+            proc_info(100, 50, "codex"),
+            proc_info(301, 1, "codex app-server --listen unix:// --managed-daemon"),
+        ]
+        .into_iter()
+        .map(|p| (p.pid, p))
+        .collect();
+        let path = PathBuf::from("/s/rollout-other.jsonl");
+        let daemon_rollouts: HashMap<u32, Vec<PathBuf>> =
+            [(301, vec![path.clone()])].into_iter().collect();
+        let tui_cwds: HashMap<u32, String> = [(100, "/w/a".into())].into_iter().collect();
+        let rollout_cwds: HashMap<PathBuf, String> = [(path, "/w/b".into())].into_iter().collect();
+
+        assert!(CodexCollector::attribute_daemon_rollouts(
+            &[100],
+            &HashMap::new(),
+            &daemon_rollouts,
+            &procs,
+            &tui_cwds,
+            &rollout_cwds,
+        )
+        .is_empty());
+    }
+
+    /// Two TUIs in one cwd keep the same rollout on every tick: the newer
+    /// PID gets the newer rollout whatever order the PIDs arrive in.
+    #[test]
+    fn tuis_sharing_a_cwd_keep_a_stable_rollout() {
+        let procs: HashMap<u32, ProcInfo> = [
+            proc_info(100, 50, "codex"),
+            proc_info(200, 60, "codex"),
+            proc_info(301, 1, "codex app-server --listen unix:// --managed-daemon"),
+        ]
+        .into_iter()
+        .map(|p| (p.pid, p))
+        .collect();
+        let older = tempfile::NamedTempFile::new().unwrap();
+        let newer = tempfile::NamedTempFile::new().unwrap();
+        let now = std::time::SystemTime::now();
+        older
+            .as_file()
+            .set_modified(now - Duration::from_secs(60))
+            .unwrap();
+        newer.as_file().set_modified(now).unwrap();
+        let (older, newer) = (older.path().to_path_buf(), newer.path().to_path_buf());
+        let daemon_rollouts: HashMap<u32, Vec<PathBuf>> =
+            [(301, vec![older.clone(), newer.clone()])]
+                .into_iter()
+                .collect();
+        let tui_cwds: HashMap<u32, String> = [(100, "/w".into()), (200, "/w".into())]
+            .into_iter()
+            .collect();
+        let rollout_cwds: HashMap<PathBuf, String> =
+            [(older.clone(), "/w".into()), (newer.clone(), "/w".into())]
+                .into_iter()
+                .collect();
+
+        for order in [[100, 200], [200, 100]] {
+            let mut got = CodexCollector::attribute_daemon_rollouts(
+                &order,
+                &HashMap::new(),
+                &daemon_rollouts,
+                &procs,
+                &tui_cwds,
+                &rollout_cwds,
+            );
+            got.sort();
+            assert_eq!(got, vec![(100, older.clone()), (200, newer.clone())]);
+        }
+    }
+
+    #[test]
+    fn tui_rollout_cwd_reads_session_meta_and_skips_desktop() {
+        let mut cli = tempfile::NamedTempFile::new().unwrap();
+        write_lines(&mut cli, &[SESSION_META]);
+        assert_eq!(
+            tui_rollout_cwd(cli.path()).as_deref(),
+            Some("/home/user/project")
+        );
+
+        let mut desktop = tempfile::NamedTempFile::new().unwrap();
+        write_lines(&mut desktop, &[DESKTOP_SESSION_META]);
+        assert_eq!(tui_rollout_cwd(desktop.path()), None);
+
+        let mut other = tempfile::NamedTempFile::new().unwrap();
+        write_lines(
+            &mut other,
+            &[r#"{"type":"event_msg","payload":{"cwd":"/x"}}"#],
+        );
+        assert_eq!(tui_rollout_cwd(other.path()), None);
     }
 
     fn owned_process(pid: u32) -> CodexProcessContext {
@@ -2176,6 +2417,7 @@ mod tests {
             last_rate_limit: None,
             desktop_recent_scanner: DesktopRecentRolloutScanner::new(),
             session_names: SessionNameIndex::new(sessions.path().join("session_index.jsonl")),
+            tui_cwds: HashMap::new(),
         };
         let mut shared = super::super::SharedProcessData {
             process_info: HashMap::new(),
