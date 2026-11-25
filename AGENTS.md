@@ -161,6 +161,7 @@ Discovery strategy:
    - TUIs sharing a cwd are paired newest PID to newest rollout. Codex records no TUI ↔ thread link, so two such rows can show each other's thread.
 3. Parse JSONL for `session_meta`, `token_count` (includes rate_limits), `agent_message` events
 4. Detect finished sessions: scan today's directory for JSONL < 5 min old not owned by running process
+5. Stopped TUI sessions use `KilledTracker` with `codex_sessions.json`, and their rollouts are skipped by step 4. `codex exec` runs and sessions with no user message are not tracked. Codex records no `/exit`, so the task column says `stopped`. Resume with `codex resume <id>`, without a permission-bypass flag.
 
 Rate limits extracted from `token_count` events:
 ```json
@@ -297,7 +298,7 @@ Tracks child processes that have open ports. When a parent session dies but the 
 | `↑`/`↓` or `k`/`j` | Select session in list |
 | `Enter` | Jump to session terminal (cmux / tmux / iTerm2) |
 | `x` | Kill selected session (SIGTERM, SIGKILL after 5s, then reset its terminal's mouse/alt-screen/key modes; see `stop.rs`); on a Stop row, dismiss it |
-| `S` | Show/hide stopped Claude sessions (`Enter` twice on one resumes it in a new detached tmux session and switches to it once Claude starts, or shows the command outside tmux) |
+| `S` | Show/hide stopped Claude, Codex and agy sessions (`Enter` twice on one resumes it in a new detached tmux session and switches to it once the agent starts, or shows the command outside tmux) |
 | `X` | Kill all orphan ports |
 | `q` | Quit |
 | `r` | Force refresh |

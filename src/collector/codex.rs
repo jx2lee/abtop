@@ -1,3 +1,4 @@
+use super::killed::{self, format_ago, KilledTracker, TrackedSession};
 use super::process::{self, ProcInfo};
 use crate::model::{
     AgentSession, ChatMessage, ChatRole, ChildProcess, FileAccess, FileOp, LaunchSurface,
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Collector for OpenAI Codex CLI sessions.
 ///
@@ -34,6 +35,11 @@ pub struct CodexCollector {
     /// Working directory per TUI PID that holds no rollout itself. A TUI
     /// never changes its cwd, so it is read once per PID.
     tui_cwds: HashMap<u32, String>,
+    /// Interactive sessions seen running, kept so they can be listed as Stop
+    /// and resumed once they end (exit, crash, reboot).
+    tracker: KilledTracker,
+    /// Parsed Stop rows by session id, with the rollout's (mtime, size) then.
+    stopped_rows: HashMap<String, ((SystemTime, u64), AgentSession)>,
 }
 
 /// Thread names set via Codex's `/rename`, read from
@@ -164,6 +170,14 @@ impl CodexCollector {
             desktop_recent_scanner: DesktopRecentRolloutScanner::new(),
             session_names: SessionNameIndex::new(codex_dir.join("session_index.jsonl")),
             tui_cwds: HashMap::new(),
+            tracker: KilledTracker::with_path(if cfg!(test) {
+                None
+            } else {
+                Some(killed::store_path("codex_sessions.json"))
+            })
+            // Codex records no `/exit`, so a clean exit looks like a kill.
+            .with_exit_check(|_| false),
+            stopped_rows: HashMap::new(),
         }
     }
 
@@ -235,6 +249,7 @@ impl CodexCollector {
 
         let mut sessions = Vec::new();
         let mut seen_jsonl = std::collections::HashSet::new();
+        let mut tracked = Vec::new();
 
         // Active sessions: running codex processes with open JSONL files
         for (pid, jsonl_path) in &pid_to_jsonl {
@@ -252,6 +267,20 @@ impl CodexCollector {
                 &shared.ports,
             ) {
                 seen_jsonl.insert(jsonl_path.clone());
+                // A TUI with no prompt yet has nothing to come back to.
+                if !is_exec && !session.session_id.is_empty() && !session.initial_prompt.is_empty()
+                {
+                    tracked.push(TrackedSession {
+                        session_id: session.session_id.clone(),
+                        pid: *pid,
+                        cwd: session.cwd.clone(),
+                        started_at: session.started_at,
+                        transcript: jsonl_path.clone(),
+                        killed: false,
+                        exited: false,
+                        seen_live: true,
+                    });
+                }
                 if let Some(new_rl) = rl {
                     let newer = self
                         .last_rate_limit
@@ -372,6 +401,10 @@ impl CodexCollector {
             }
         }
 
+        self.tracker.update(tracked);
+        let stopped = self.stopped_sessions(&mut seen_jsonl, shared);
+        sessions.extend(stopped);
+
         // Recently finished sessions: scan today's JSONL files not owned by any running process.
         // This ensures Codex sessions transition to Done instead of vanishing.
         if let Some(recent_dir) = Self::today_session_dir(&self.sessions_dir) {
@@ -444,6 +477,69 @@ impl CodexCollector {
 
         sessions.sort_by_key(|s| std::cmp::Reverse(s.started_at));
         sessions
+    }
+
+    /// Stop rows for tracked sessions that are no longer running. Their
+    /// rollouts go into `seen_jsonl` so they are not also listed as Done.
+    fn stopped_sessions(
+        &mut self,
+        seen_jsonl: &mut HashSet<PathBuf>,
+        shared: &super::SharedProcessData,
+    ) -> Vec<AgentSession> {
+        let stopped = self.tracker.killed();
+        let ids: HashSet<&str> = stopped.iter().map(|s| s.session_id.as_str()).collect();
+        self.stopped_rows.retain(|id, _| ids.contains(id.as_str()));
+        let mut rows = Vec::new();
+        for rec in &stopped {
+            let Ok(meta) = fs::symlink_metadata(&rec.transcript) else {
+                continue;
+            };
+            if !meta.is_file() || seen_jsonl.contains(&rec.transcript) {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let identity = (mtime, meta.len());
+            if self
+                .stopped_rows
+                .get(&rec.session_id)
+                .is_none_or(|(parsed, _)| *parsed != identity)
+            {
+                // An old rollout's rate limit is stale, so it is dropped.
+                let Some((row, _)) = self.load_session_with_rate_limit(
+                    CodexProcessContext {
+                        pid: None,
+                        is_exec: false,
+                        owns_process_tree: false,
+                        unknown_process_owner: false,
+                    },
+                    &rec.transcript,
+                    &shared.process_info,
+                    &shared.children_map,
+                    &shared.ports,
+                ) else {
+                    continue;
+                };
+                self.stopped_rows
+                    .insert(rec.session_id.clone(), (identity, row));
+            }
+            let Some((_, row)) = self.stopped_rows.get(&rec.session_id) else {
+                continue;
+            };
+            let mut row = row.clone();
+            let idle_secs = SystemTime::now()
+                .duration_since(mtime)
+                .map_or(0, |d| d.as_secs());
+            // PID 0: the old PID may already belong to an unrelated process.
+            row.pid = 0;
+            row.status = SessionStatus::Killed;
+            row.current_tasks = vec![format!(
+                "stopped · last active {} ago",
+                format_ago(idle_secs)
+            )];
+            seen_jsonl.insert(rec.transcript.clone());
+            rows.push(row);
+        }
+        rows
     }
 
     /// Get today's session directory path: ~/.codex/sessions/YYYY/MM/DD
@@ -1048,6 +1144,11 @@ impl super::AgentCollector for CodexCollector {
         self.last_rate_limit
             .clone()
             .or_else(super::rate_limit::read_codex_cache)
+    }
+
+    fn forget_killed(&mut self, session_id: &str) -> bool {
+        self.stopped_rows.remove(session_id);
+        self.tracker.forget(session_id)
     }
 }
 
@@ -2402,6 +2503,77 @@ mod tests {
         assert_eq!(index.get("c"), None);
     }
 
+    fn test_collector(sessions_dir: &Path) -> CodexCollector {
+        CodexCollector {
+            sessions_dir: sessions_dir.to_path_buf(),
+            last_rate_limit: None,
+            desktop_recent_scanner: DesktopRecentRolloutScanner::new(),
+            session_names: SessionNameIndex::new(sessions_dir.join("session_index.jsonl")),
+            tui_cwds: HashMap::new(),
+            tracker: KilledTracker::with_path(None),
+            stopped_rows: HashMap::new(),
+        }
+    }
+
+    fn empty_shared() -> super::super::SharedProcessData {
+        super::super::SharedProcessData {
+            process_info: HashMap::new(),
+            children_map: HashMap::new(),
+            ports: HashMap::new(),
+            slow_tick: false,
+            mcp_server_pids: HashSet::new(),
+            mcp_owned_rollouts: HashSet::new(),
+            mcp_suppress: true,
+            desktop_rollout_fd_map: HashMap::new(),
+        }
+    }
+
+    /// A TUI session seen running and then gone (exit, crash, reboot) is a
+    /// Stop row with PID 0, not also a Done row, until `x` forgets it.
+    #[test]
+    fn gone_tui_session_is_a_stop_row_until_forgotten() {
+        let sessions = tempfile::tempdir().unwrap();
+        let today = sessions
+            .path()
+            .join(chrono::Local::now().format("%Y/%m/%d").to_string());
+        fs::create_dir_all(&today).unwrap();
+        let rollout = today.join("rollout-tui.jsonl");
+        write_jsonl(
+            &rollout,
+            &[
+                SESSION_META,
+                r#"{"type":"event_msg","timestamp":"2026-03-28T15:01:00Z","payload":{"type":"user_message","message":"do a thing"}}"#,
+            ],
+        );
+        let mut collector = test_collector(sessions.path());
+        collector.tracker.update(vec![TrackedSession {
+            session_id: "sess-123".into(),
+            pid: 4242,
+            cwd: "/home/user/project".into(),
+            started_at: 1,
+            transcript: rollout,
+            killed: false,
+            exited: false,
+            seen_live: true,
+        }]);
+        let shared = empty_shared();
+
+        let rows = collector.collect_sessions(&shared);
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_id, "sess-123");
+        assert_eq!(rows[0].pid, 0);
+        assert_eq!(rows[0].status, SessionStatus::Killed);
+        assert!(rows[0].current_tasks[0].starts_with("stopped · last active"));
+
+        assert!(super::super::AgentCollector::forget_killed(
+            &mut collector,
+            "sess-123"
+        ));
+        let rows = collector.collect_sessions(&shared);
+        assert!(rows.iter().all(|r| r.status != SessionStatus::Killed));
+    }
+
     #[test]
     fn desktop_filesystem_only_rollout_is_unknown_without_fd_owner() {
         let sessions = tempfile::tempdir().unwrap();
@@ -2412,23 +2584,8 @@ mod tests {
         let active = today.join("rollout-active.jsonl");
         write_jsonl(&active, &[DESKTOP_SESSION_META]);
 
-        let mut collector = CodexCollector {
-            sessions_dir: sessions.path().to_path_buf(),
-            last_rate_limit: None,
-            desktop_recent_scanner: DesktopRecentRolloutScanner::new(),
-            session_names: SessionNameIndex::new(sessions.path().join("session_index.jsonl")),
-            tui_cwds: HashMap::new(),
-        };
-        let mut shared = super::super::SharedProcessData {
-            process_info: HashMap::new(),
-            children_map: HashMap::new(),
-            ports: HashMap::new(),
-            slow_tick: false,
-            mcp_server_pids: HashSet::new(),
-            mcp_owned_rollouts: HashSet::new(),
-            mcp_suppress: true,
-            desktop_rollout_fd_map: HashMap::new(),
-        };
+        let mut collector = test_collector(sessions.path());
+        let mut shared = empty_shared();
         shared.process_info.insert(
             99,
             proc_info(

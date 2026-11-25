@@ -194,7 +194,7 @@ fn is_shell_safe(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jump::{AGY_RESUME, CLAUDE_RESUME};
+    use crate::jump::{AGY_RESUME, CLAUDE_RESUME, CODEX_RESUME};
 
     #[test]
     fn resume_command_allows_skipping_permissions() {
@@ -210,6 +210,15 @@ mod tests {
             resume_command(AGY_RESUME, "abcd-1234"),
             "clear; agy --conversation abcd-1234"
         );
+    }
+
+    #[test]
+    fn codex_resume_does_not_bypass_permissions() {
+        assert_eq!(
+            resume_command(CODEX_RESUME, "abcd-1234"),
+            "clear; codex resume abcd-1234"
+        );
+        assert_eq!(crate::jump::resume_command("codex"), CODEX_RESUME);
     }
 
     #[test]

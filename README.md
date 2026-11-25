@@ -188,6 +188,12 @@ Antigravity CLI conversations work the same way, recorded in
 `agy --conversation <id>`, which keeps agy's normal permission prompts. One-shot
 `agy -p` runs are not listed. On macOS and Linux only.
 
+Codex CLI sessions are recorded in `codex_sessions.json` in the same directory.
+`Enter` runs `codex resume <id>`, which keeps Codex's normal approval and
+sandbox settings. Codex does not record `/exit`, so the task column says
+`stopped` for every Codex session. `codex exec` runs and sessions with no
+prompt yet are not listed.
+
 ## Library / JSON snapshot
 
 abtop is also a library crate, so local tools can reuse its data-collection

@@ -87,12 +87,16 @@ pub const CLAUDE_RESUME: &str = "claude --allow-dangerously-skip-permissions --r
 /// flag turns permission bypass on outright, so it is deliberately left out.
 pub const AGY_RESUME: &str = "agy --conversation";
 
+/// Command that reopens a stopped Codex session. Like agy, Codex has no flag
+/// that only allows permission bypass, so none is passed.
+pub const CODEX_RESUME: &str = "codex resume";
+
 /// The command, without the session id, that reopens a stopped session.
 pub fn resume_command(agent_cli: &str) -> &'static str {
-    if agent_cli == "agy" {
-        AGY_RESUME
-    } else {
-        CLAUDE_RESUME
+    match agent_cli {
+        "agy" => AGY_RESUME,
+        "codex" => CODEX_RESUME,
+        _ => CLAUDE_RESUME,
     }
 }
 
