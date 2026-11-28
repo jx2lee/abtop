@@ -297,6 +297,8 @@ Tracks child processes that have open ports. When a parent session dies but the 
 |-----|--------|
 | `↑`/`↓` or `k`/`j` | Select session in list |
 | `Enter` | Jump to session terminal (cmux / tmux / iTerm2) |
+| `/` | Filter sessions as you type by project, model, session ID, first prompt, cwd or status, and by session name while `n` shows names (`App::session_matches`) |
+| `n` | Show session names in place of summaries; a session without a name keeps its summary |
 | `x` | Kill selected session (SIGTERM, SIGKILL after 5s, then reset its terminal's mouse/alt-screen/key modes; see `stop.rs`); on a Stop row, dismiss it |
 | `S` | Show/hide stopped Claude, Codex and agy sessions (`Enter` twice on one resumes it in a new detached tmux session and switches to it once the agent starts, or shows the command outside tmux) |
 | `X` | Kill all orphan ports |

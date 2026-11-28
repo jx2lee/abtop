@@ -312,6 +312,9 @@ impl App {
 
     pub fn toggle_session_name(&mut self) {
         self.show_session_name = !self.show_session_name;
+        // The filter matches session names only while they are shown, so the
+        // selected row can drop out of the filtered list.
+        self.clamp_selection_to_visible();
     }
 
     pub fn toggle_config(&mut self) {
@@ -688,13 +691,15 @@ impl App {
         self.sessions
             .iter()
             .enumerate()
-            .filter(|(_, s)| Self::session_matches(s, &query))
+            .filter(|(_, s)| self.session_matches(s, &query))
             .map(|(i, _)| i)
             .collect()
     }
 
-    fn session_matches(s: &AgentSession, query: &str) -> bool {
-        s.project_name.to_lowercase().contains(query)
+    /// Session names count only while `n` shows them in place of summaries.
+    fn session_matches(&self, s: &AgentSession, query: &str) -> bool {
+        (self.show_session_name && s.session_name.to_lowercase().contains(query))
+            || s.project_name.to_lowercase().contains(query)
             || s.model.to_lowercase().contains(query)
             || s.session_id.to_lowercase().contains(query)
             || s.initial_prompt.to_lowercase().contains(query)
@@ -1317,5 +1322,56 @@ mod tests {
         assert!(!is_killable_agent_command(
             "/Applications/Codex.app/Contents/Resources/codex app-server --analytics-default-enabled"
         ));
+    }
+
+    fn app_with(sessions: Vec<AgentSession>) -> App {
+        let mut app = App::new_with_config(
+            crate::theme::Theme::default(),
+            &[],
+            crate::config::PanelVisibility::default(),
+        );
+        app.sessions = sessions;
+        app
+    }
+
+    fn type_filter(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.filter_push(c);
+        }
+    }
+
+    #[test]
+    fn filter_matches_session_names_only_while_they_are_shown() {
+        let mut named = session("aaa", 0);
+        named.session_name = "Flink deploy for the Café".to_string();
+        let mut app = app_with(vec![session("bbb", 0), named]);
+
+        type_filter(&mut app, "flink");
+        assert!(app.visible_indices().is_empty());
+
+        app.toggle_session_name();
+        assert_eq!(app.visible_indices(), vec![1]);
+        assert_eq!(app.selected, 1);
+
+        app.clear_filter();
+        type_filter(&mut app, "CAFÉ");
+        assert_eq!(app.visible_indices(), vec![1]);
+    }
+
+    #[test]
+    fn hiding_session_names_moves_selection_off_a_row_the_filter_drops() {
+        let mut named = session("aaa", 0);
+        named.session_name = "deploy fix".to_string();
+        let mut project = session("bbb", 0);
+        project.project_name = "deploy-tools".to_string();
+        let mut app = app_with(vec![named, project]);
+        app.toggle_session_name();
+        type_filter(&mut app, "deploy");
+        assert_eq!(app.visible_indices(), vec![0, 1]);
+        assert_eq!(app.selected, 0);
+
+        app.toggle_session_name();
+        assert_eq!(app.visible_indices(), vec![1]);
+        assert_eq!(app.selected, 1);
     }
 }

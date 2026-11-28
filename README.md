@@ -156,6 +156,8 @@ When `language` is unset, abtop auto-detects from `LANG` — any value starting 
 | ------------------ | ------------------------------------ |
 | `↑`/`↓` or `k`/`j` | Select session                       |
 | `Enter`            | Jump to session terminal             |
+| `/`                | Filter sessions                      |
+| `n`                | Session names instead of summaries   |
 | `x`                | Kill selected session                |
 | `X`                | Kill all orphan ports                |
 | `S`                | Show/hide stopped sessions           |
@@ -164,6 +166,13 @@ When `language` is unset, abtop auto-detects from `LANG` — any value starting 
 | `Esc`              | Open/close config page               |
 | `q`                | Quit                                 |
 | `r`                | Force refresh                        |
+
+### Filtering
+
+`/` filters the list as you type. It matches the project, model, session ID,
+first prompt, working directory, and status. While `n` shows session names in
+place of summaries, it matches session names too. `Enter` keeps the filter and
+`Esc` clears it.
 
 ### Stopped Sessions
 

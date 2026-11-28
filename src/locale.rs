@@ -116,7 +116,7 @@ static LOCALE_EN: LazyLock<std::collections::HashMap<&str, &str>> = LazyLock::ne
     m.insert("help.press_key", " Press any key to close ");
     m.insert("help.select_session", "select session");
     m.insert("help.jump_tmux", "jump to session terminal");
-    m.insert("help.filter", "filter sessions");
+    m.insert("help.filter", "filter sessions (names too in n mode)");
     m.insert("help.clear_filter", "clear filter / close overlay");
     m.insert("help.kill_session", "kill selected session");
     m.insert("help.kill_orphans", "kill orphan ports");
@@ -374,7 +374,7 @@ static LOCALE_ZH: LazyLock<std::collections::HashMap<&str, &str>> = LazyLock::ne
     m.insert("help.press_key", " 按任意键关闭 ");
     m.insert("help.select_session", "选择会话");
     m.insert("help.jump_tmux", "jump to session terminal");
-    m.insert("help.filter", "过滤会话");
+    m.insert("help.filter", "过滤会话（n 模式下含会话名称）");
     m.insert("help.clear_filter", "清除过滤 / 关闭覆盖");
     m.insert("help.kill_session", "终止选中的会话");
     m.insert("help.kill_orphans", "终止孤立端口");
