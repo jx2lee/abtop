@@ -489,6 +489,11 @@ impl CodexCollector {
         let stopped = self.tracker.killed();
         let ids: HashSet<&str> = stopped.iter().map(|s| s.session_id.as_str()).collect();
         self.stopped_rows.retain(|id, _| ids.contains(id.as_str()));
+        if !shared.show_killed {
+            // Still keep the recently finished scan off these rollouts.
+            seen_jsonl.extend(stopped.into_iter().map(|rec| rec.transcript));
+            return Vec::new();
+        }
         let mut rows = Vec::new();
         for rec in &stopped {
             let Ok(meta) = fs::symlink_metadata(&rec.transcript) else {
@@ -2525,6 +2530,7 @@ mod tests {
             mcp_owned_rollouts: HashSet::new(),
             mcp_suppress: true,
             desktop_rollout_fd_map: HashMap::new(),
+            show_killed: true,
         }
     }
 
@@ -2556,6 +2562,12 @@ mod tests {
             exited: false,
             seen_live: true,
         }]);
+        let hidden = super::super::SharedProcessData {
+            show_killed: false,
+            ..empty_shared()
+        };
+        assert!(collector.collect_sessions(&hidden).is_empty());
+        assert!(collector.stopped_rows.is_empty());
         let shared = empty_shared();
 
         let rows = collector.collect_sessions(&shared);

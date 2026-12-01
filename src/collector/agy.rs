@@ -397,12 +397,15 @@ impl AgyCollector {
         }
     }
 
-    fn track_stopped(&mut self, tracked: Vec<TrackedSession>) -> Vec<AgentSession> {
+    fn track_stopped(&mut self, tracked: Vec<TrackedSession>, show: bool) -> Vec<AgentSession> {
         self.tracker.update(tracked);
         let stopped = self.tracker.killed();
         let ids: HashSet<&str> = stopped.iter().map(|s| s.session_id.as_str()).collect();
         self.stopped_transcripts
             .retain(|id, _| ids.contains(id.as_str()));
+        if !show {
+            return Vec::new();
+        }
         stopped
             .iter()
             .filter_map(|rec| self.stopped_row(rec))
@@ -463,7 +466,7 @@ impl super::AgentCollector for AgyCollector {
             self.refresh_runs();
             self.collect_live(shared, &mut sessions, &mut tracked);
         }
-        let stopped = self.track_stopped(tracked);
+        let stopped = self.track_stopped(tracked, shared.show_killed);
         sessions.extend(stopped);
         sessions
     }
@@ -1070,9 +1073,13 @@ mod tests {
             exited: false,
             seen_live: true,
         };
-        assert!(collector.track_stopped(vec![record]).is_empty());
+        assert!(collector.track_stopped(vec![record], true).is_empty());
 
-        let rows = collector.track_stopped(vec![]);
+        // While stopped sessions are hidden, the transcript is not read.
+        assert!(collector.track_stopped(vec![], false).is_empty());
+        assert!(collector.stopped_transcripts.is_empty());
+
+        let rows = collector.track_stopped(vec![], true);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, SessionStatus::Killed);
         assert_eq!(rows[0].pid, 0);
@@ -1083,7 +1090,7 @@ mod tests {
             &mut collector,
             "abc"
         ));
-        assert!(collector.track_stopped(vec![]).is_empty());
+        assert!(collector.track_stopped(vec![], true).is_empty());
         fs::remove_dir_all(&root).unwrap();
     }
 

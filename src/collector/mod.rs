@@ -148,6 +148,10 @@ pub struct SharedProcessData {
     /// Cached Desktop app-server PID -> open rollout files. This is populated
     /// by a background scanner so slow macOS lsof calls cannot block the TUI.
     pub desktop_rollout_fd_map: HashMap<u32, Vec<PathBuf>>,
+    /// True while stopped sessions are listed (Shift+S). Otherwise collectors
+    /// still track sessions but build no Stop rows: reading every stopped
+    /// transcript is most of the first tick, and the rows would be dropped.
+    pub show_killed: bool,
 }
 
 /// Context window size for this model (e.g. 200K, 1M).
@@ -199,6 +203,7 @@ impl SharedProcessData {
             mcp_owned_rollouts: HashSet::new(),
             mcp_suppress: true,
             desktop_rollout_fd_map: HashMap::new(),
+            show_killed: false,
         }
     }
 }
@@ -500,6 +505,7 @@ impl MultiCollector {
             shared.mcp_server_pids = detection.server_pids;
             shared.mcp_owned_rollouts = detection.owned_rollouts;
         }
+        shared.show_killed = self.show_killed;
 
         if self.codex_enabled {
             let desktop_pids = CodexCollector::find_codex_desktop_pids_from_shared(

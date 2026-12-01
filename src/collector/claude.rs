@@ -185,13 +185,13 @@ impl ClaudeCollector {
         self.evict_stale_cache(&sessions);
 
         sessions.sort_by_key(|s| std::cmp::Reverse(s.started_at));
-        sessions.extend(self.track_killed(&sessions));
+        sessions.extend(self.track_killed(&sessions, shared.show_killed));
         sessions
     }
 
-    /// Feed this tick's live sessions to the tracker and build rows for
-    /// sessions that vanished without a clean `/exit`.
-    fn track_killed(&mut self, live: &[AgentSession]) -> Vec<AgentSession> {
+    /// Feed this tick's live sessions to the tracker and, when `show` is set,
+    /// build rows for sessions that vanished without a clean `/exit`.
+    fn track_killed(&mut self, live: &[AgentSession], show: bool) -> Vec<AgentSession> {
         let tracked: Vec<TrackedSession> = live
             .iter()
             .filter_map(|s| {
@@ -215,6 +215,9 @@ impl ClaudeCollector {
             killed.iter().map(|s| s.session_id.as_str()).collect();
         self.killed_cache
             .retain(|sid, _| killed_ids.contains(sid.as_str()));
+        if !show {
+            return Vec::new();
+        }
         killed
             .iter()
             .filter_map(|rec| self.killed_session(rec))
@@ -4451,7 +4454,7 @@ n/Users/bob/.claude-alt/projects/-Users-bob-project/session.jsonl
                 &HashMap::new(),
                 &ctx,
             );
-            let killed = collector.track_killed(&live);
+            let killed = collector.track_killed(&live, true);
             (live[0].session_id.clone(), killed.len())
         };
 
@@ -4462,6 +4465,46 @@ n/Users/bob/.claude-alt/projects/-Users-bob-project/session.jsonl
 
         write_transcript(&projects, cwd, "after-clear", "second");
         assert_eq!(tick(&mut collector), ("after-clear".to_string(), 0));
+    }
+
+    #[test]
+    fn test_hidden_stopped_session_is_tracked_but_not_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join(".claude");
+        let sessions_dir = profile.join("sessions");
+        let projects = profile.join("projects");
+        let cwd = Path::new("/work/repo");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&projects).unwrap();
+
+        let pid = 7780;
+        let session_path = sessions_dir.join(format!("{}.json", pid));
+        write_versioned_session_file(&session_path, pid, "gone", cwd);
+        write_transcript(&projects, cwd, "gone", "first");
+
+        let config = ConfigDir::new(profile.clone());
+        let process_info = make_proc_info(pid, "claude");
+        let mut collector = ClaudeCollector::new();
+        collector.config_dirs = vec![config.clone()];
+        let session_paths = vec![(session_path, config)];
+        let ctx = build_discovery_context(&session_paths, &process_info, 0);
+        let live = collector.load_session_paths(
+            &session_paths,
+            &process_info,
+            &HashMap::new(),
+            &HashMap::new(),
+            &ctx,
+        );
+        assert!(collector.track_killed(&live, false).is_empty());
+
+        // The process is gone while stopped sessions are hidden.
+        assert!(collector.track_killed(&[], false).is_empty());
+        assert!(collector.killed_cache.is_empty());
+
+        let rows = collector.track_killed(&[], true);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_id, "gone");
+        assert_eq!(rows[0].status, SessionStatus::Killed);
     }
 
     #[test]
