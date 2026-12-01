@@ -267,6 +267,7 @@ Current task (2nd line under each session):
 
 Each session gets a one-line summary title generated via `claude --print`:
 - Spawned as background process with 10s timeout
+- Runs with the user's hooks, MCP servers and commands off and no session file (`SUMMARY_ARGS`); with them on, heavy SessionStart hooks made each call take 22s, so every call timed out and was retried on each launch
 - Rejects generic/empty output; falls back to sanitized first prompt (28 chars)
 - Cached to `~/.cache/abtop/summaries.json` (persists across runs)
 - Max 3 concurrent summary jobs, max 2 retries per session

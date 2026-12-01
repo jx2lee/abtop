@@ -969,6 +969,20 @@ impl App {
     }
 }
 
+/// Arguments for the title call. A title needs none of the user's hooks, MCP
+/// servers, or commands, and loading them can outlast the 10s timeout (22s with
+/// heavy SessionStart hooks), so every call was killed and retried on each
+/// launch. The call is not saved as a session either.
+const SUMMARY_ARGS: [&str; 7] = [
+    "--print",
+    "--strict-mcp-config",
+    "--settings",
+    r#"{"disableAllHooks":true}"#,
+    "--disable-slash-commands",
+    "--no-session-persistence",
+    "-",
+];
+
 /// Call `claude --print` via stdin pipe to summarize a prompt.
 /// Returns `None` on timeout so the caller can retry later.
 fn generate_summary(prompt: &str, assistant_text: &str) -> Option<String> {
@@ -997,7 +1011,7 @@ fn generate_summary(prompt: &str, assistant_text: &str) -> Option<String> {
     );
 
     let mut child = match Command::new("claude")
-        .args(["--print", "-"])
+        .args(SUMMARY_ARGS)
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1322,6 +1336,21 @@ mod tests {
         assert!(!is_killable_agent_command(
             "/Applications/Codex.app/Contents/Resources/codex app-server --analytics-default-enabled"
         ));
+    }
+
+    #[test]
+    fn summary_call_skips_hooks_mcp_servers_and_session_files() {
+        assert!(SUMMARY_ARGS.contains(&"--strict-mcp-config"));
+        assert!(SUMMARY_ARGS.contains(&"--no-session-persistence"));
+        let settings = SUMMARY_ARGS
+            .iter()
+            .position(|a| *a == "--settings")
+            .map(|i| SUMMARY_ARGS[i + 1])
+            .expect("settings are passed");
+        let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+        assert_eq!(settings["disableAllHooks"], true);
+        // The prompt still arrives on stdin.
+        assert_eq!(SUMMARY_ARGS.last(), Some(&"-"));
     }
 
     fn app_with(sessions: Vec<AgentSession>) -> App {
