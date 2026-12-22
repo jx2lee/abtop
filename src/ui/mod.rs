@@ -867,28 +867,7 @@ fn session_at(app: &App, area: Rect, row: u16) -> Option<usize> {
     }
 
     let visible_rows = table_h.saturating_sub(1) as usize;
-    let selected_pos = visible.iter().position(|&i| i == app.selected).unwrap_or(0);
-    let selected_row_start: usize = visible
-        .iter()
-        .take(selected_pos)
-        .map(|&i| {
-            let base = 2;
-            if app.tree_view {
-                base + app.sessions[i].subagents.len()
-            } else {
-                base
-            }
-        })
-        .sum();
-    let selected_session_rows = if app.tree_view {
-        2 + app
-            .sessions
-            .get(app.selected)
-            .map_or(0, |s| s.subagents.len())
-    } else {
-        2
-    };
-    let scroll_offset = (selected_row_start + selected_session_rows).saturating_sub(visible_rows);
+    let scroll_offset = sessions::session_scroll_offset(app, visible_rows);
     let target_row = scroll_offset + row.saturating_sub(table_y + 1) as usize;
     let mut offset = 0usize;
     for &idx in &visible {
@@ -1317,6 +1296,34 @@ mod tests {
         assert_eq!(
             click_target(&app, area, ports_area.x + 2, kill_row),
             Some(ClickTarget::KillOrphanPorts)
+        );
+    }
+
+    #[test]
+    fn click_hits_the_drawn_session_after_scrolling_back_up() {
+        let mut app = App::new_with_config(Theme::default(), &[], PanelVisibility::default());
+        crate::demo::populate_demo(&mut app);
+        // Too short for every demo session, so the list scrolls.
+        let area = Rect::new(0, 0, 120, 26);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        let last = app.sessions.len() - 1;
+        app.selected = last;
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        app.select_prev();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+
+        assert!(app.session_scroll.get() > 0, "the list should be scrolled");
+        let buffer = terminal.backend().buffer();
+        let marker = (0..area.height)
+            .find(|&y| buffer[(1, y)].symbol() == "►")
+            .unwrap();
+        assert_eq!(
+            click_target(&app, area, 3, marker),
+            Some(ClickTarget::Session(last - 1))
+        );
+        assert_eq!(
+            click_target(&app, area, 3, marker + 2),
+            Some(ClickTarget::Session(last))
         );
     }
 

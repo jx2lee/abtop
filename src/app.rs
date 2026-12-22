@@ -2,6 +2,7 @@ use crate::collector::{read_rate_limits, McpServer, MultiCollector};
 use crate::host_info::{AgentAggregate, HostMetrics, HostSampler};
 use crate::model::{AgentSession, OrphanPort, RateLimitInfo, SessionStatus};
 use crate::theme::Theme;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -87,6 +88,10 @@ impl NarrowSection {
 pub struct App {
     pub sessions: Vec<AgentSession>,
     pub selected: usize,
+    /// First table row drawn in the session list, kept between frames so the
+    /// list scrolls only when the selection leaves it. A `Cell` because drawing
+    /// borrows the app immutably.
+    pub session_scroll: Cell<usize>,
     pub should_quit: bool,
     /// Token rate per tick (delta). Ring buffer for the braille graph.
     pub token_rates: VecDeque<f64>,
@@ -184,6 +189,7 @@ impl App {
         Self {
             sessions: Vec::new(),
             selected: 0,
+            session_scroll: Cell::new(0),
             should_quit: false,
             token_rates: VecDeque::with_capacity(GRAPH_HISTORY_LEN),
             rate_limits: Vec::new(),

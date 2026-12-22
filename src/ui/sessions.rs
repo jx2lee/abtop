@@ -10,6 +10,28 @@ use ratatui::Frame;
 
 use super::{btop_block_active, fmt_mem_kb, fmt_tokens, grad_at, make_gradient, truncate_str};
 
+/// First table row to draw: the previous one, moved only as far as needed to
+/// show the selected session. A session taller than the list shows its top rows.
+pub(crate) fn session_scroll_offset(app: &App, visible_rows: usize) -> usize {
+    let mut total_rows = 0;
+    let mut selected = 0..0;
+    for i in app.visible_indices() {
+        let mut rows = 2;
+        if app.tree_view {
+            rows += app.sessions[i].subagents.len();
+        }
+        if i == app.selected {
+            selected = total_rows..total_rows + rows;
+        }
+        total_rows += rows;
+    }
+    app.session_scroll
+        .get()
+        .max(selected.end.saturating_sub(visible_rows))
+        .min(selected.start)
+        .min(total_rows.saturating_sub(visible_rows))
+}
+
 pub(crate) fn draw_sessions_panel(f: &mut Frame, app: &App, area: Rect, theme: &Theme) {
     draw_sessions_panel_active(f, app, area, theme, false);
 }
@@ -426,7 +448,6 @@ pub(crate) fn draw_sessions_panel_active(
     }
 
     // Scroll: rows vary per session in tree view; use the built row list as the source of truth.
-    let visible_sessions = app.visible_indices();
     let total_rows = rows.len();
     let needs_scroll = total_rows > panel_chunks[0].height.saturating_sub(1) as usize;
 
@@ -446,34 +467,8 @@ pub(crate) fn draw_sessions_panel_active(
     }
 
     let visible_rows = table_area.height.saturating_sub(1) as usize; // -1 for header
-                                                                     // Row offset for the selected session, accounting for subagent rows in tree view
-                                                                     // and filter-hidden sessions above it.
-    let selected_pos = visible_sessions
-        .iter()
-        .position(|&i| i == app.selected)
-        .unwrap_or(0);
-    let selected_row_start: usize = visible_sessions
-        .iter()
-        .take(selected_pos)
-        .map(|&i| {
-            let base = 2;
-            if app.tree_view {
-                base + app.sessions[i].subagents.len()
-            } else {
-                base
-            }
-        })
-        .sum();
-    let selected_session_rows = if app.tree_view {
-        2 + app
-            .sessions
-            .get(app.selected)
-            .map_or(0, |s| s.subagents.len())
-    } else {
-        2
-    };
-    let selected_row_end = selected_row_start + selected_session_rows;
-    let scroll_offset = selected_row_end.saturating_sub(visible_rows);
+    let scroll_offset = session_scroll_offset(app, visible_rows);
+    app.session_scroll.set(scroll_offset);
     let visible = if scroll_offset < rows.len() {
         rows.into_iter().skip(scroll_offset).collect::<Vec<_>>()
     } else {
@@ -1270,7 +1265,7 @@ fn draw_timeline(
 mod tests {
     use super::*;
     use crate::config::PanelVisibility;
-    use crate::model::{LaunchSurface, SessionStatus};
+    use crate::model::{LaunchSurface, SessionStatus, SubAgent};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -1451,7 +1446,7 @@ mod tests {
             .draw(|f| draw_sessions_panel(f, &app, area, &app.theme))
             .unwrap();
 
-        app.selected = 2;
+        app.selected = 0;
         terminal
             .draw(|f| draw_sessions_panel(f, &app, area, &app.theme))
             .unwrap();
@@ -1461,6 +1456,91 @@ mod tests {
             !text.contains("STALE") && !text.contains("fourth44"),
             "offscreen session row should be cleared after selection scroll\n{text}"
         );
+    }
+
+    /// Draw the panel with five rows of session list. Returns the first table
+    /// row drawn and the screen row of the selection marker (2 is the top one).
+    fn draw_five_row_list(terminal: &mut Terminal<TestBackend>, app: &App) -> (usize, u16) {
+        terminal
+            .draw(|f| draw_sessions_panel(f, app, f.area(), &app.theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let marker = (0..buffer.area.height)
+            .find(|&y| buffer[(1, y)].symbol() == "►")
+            .expect("the selected session should be drawn");
+        (app.session_scroll.get(), marker)
+    }
+
+    #[test]
+    fn session_list_scrolls_only_when_the_selection_leaves_it() {
+        let mut app = App::new_with_config(Theme::default(), &[], PanelVisibility::default());
+        app.sessions = vec![
+            test_session("first111", "first"),
+            test_session("second22", "second"),
+            test_session("third333", "third"),
+            test_session("fourth44", "fourth"),
+        ];
+        let mut terminal = Terminal::new(TestBackend::new(120, 14)).unwrap();
+
+        let mut seen = vec![draw_five_row_list(&mut terminal, &app)];
+        for _ in 0..3 {
+            app.select_next();
+            seen.push(draw_five_row_list(&mut terminal, &app));
+        }
+        assert_eq!(seen, [(0, 2), (0, 4), (1, 5), (3, 5)], "moving down");
+
+        seen.clear();
+        for _ in 0..3 {
+            app.select_prev();
+            seen.push(draw_five_row_list(&mut terminal, &app));
+        }
+        // The marker moves up inside the list first; then the list follows it.
+        assert_eq!(seen, [(3, 3), (2, 2), (0, 2)], "moving up");
+    }
+
+    #[test]
+    fn session_list_scroll_shrinks_with_the_list() {
+        let mut app = App::new_with_config(Theme::default(), &[], PanelVisibility::default());
+        app.sessions = vec![
+            test_session("first111", "first"),
+            test_session("second22", "second"),
+            test_session("third333", "third"),
+            test_session("fourth44", "fourth"),
+        ];
+        app.selected = 3;
+        let mut terminal = Terminal::new(TestBackend::new(120, 14)).unwrap();
+        assert_eq!(draw_five_row_list(&mut terminal, &app), (3, 5));
+
+        // Six rows left for five: no blank rows below the last session.
+        app.sessions.remove(0);
+        app.selected = 2;
+        assert_eq!(draw_five_row_list(&mut terminal, &app), (1, 5));
+    }
+
+    #[test]
+    fn session_taller_than_the_list_shows_its_own_row() {
+        let mut app = App::new_with_config(Theme::default(), &[], PanelVisibility::default());
+        app.sessions = vec![
+            test_session("first111", "first"),
+            test_session("second22", "second"),
+            test_session("third333", "third"),
+        ];
+        app.tree_view = true;
+        app.sessions[1].subagents = (0..6)
+            .map(|i| SubAgent {
+                name: format!("agent-{i}"),
+                status: "done".into(),
+                tokens: 0,
+            })
+            .collect();
+        let mut terminal = Terminal::new(TestBackend::new(120, 14)).unwrap();
+
+        app.selected = 1;
+        assert_eq!(draw_five_row_list(&mut terminal, &app), (2, 2));
+        app.select_next();
+        assert_eq!(draw_five_row_list(&mut terminal, &app), (7, 5));
+        app.select_prev();
+        assert_eq!(draw_five_row_list(&mut terminal, &app), (2, 2));
     }
 
     #[test]
